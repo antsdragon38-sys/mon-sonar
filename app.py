@@ -3,8 +3,8 @@ Sonar Crypto - version corrigée
 
 Lancement :
     pip install flask pandas numpy
-    TELEGRAM_TOKEN = "8815500753:AAFc-MfHd8eyf4zVmtYyz35cQg4A3xEezWc"
-TELEGRAM_CHAT_ID = "9074323021"
+    export TELEGRAM_TOKEN="123456:ABC..."     (Windows : set TELEGRAM_TOKEN=...)
+    export TELEGRAM_CHAT_ID="123456789"
     python sonar.py
 
 Sans token Telegram, les alertes s'affichent simplement dans la console
