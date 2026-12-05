@@ -1,150 +1,214 @@
-from flask import Flask
+"""
+Sonar Crypto - version corrigée
+
+Lancement :
+    pip install flask pandas numpy
+    TELEGRAM_TOKEN = "8815500753:AAFc-MfHd8eyf4zVmtYyz35cQg4A3xEezWc"
+TELEGRAM_CHAT_ID = "9074323021"
+    python sonar.py
+
+Sans token Telegram, les alertes s'affichent simplement dans la console
+(pratique pour tester).
+"""
+import os
+import json
+import time
+import datetime
 import urllib.request
 import urllib.parse
-import json
-import pandas as pd
-import numpy as np
-import datetime
-import time
+import urllib.error
 from threading import Thread
-import os
 
-app = Flask(__name__)
+import numpy as np
+import pandas as pd
+from flask import Flask
 
 # --- CONFIGURATION ---
-TIMEFRAME = '15m' 
-SCAN_INTERVAL = 60 
+# Durée d'une bougie : 1m, 5m ou 15m (défaut). Plus c'est court, plus l'alerte est rapide,
+# mais plus il y a de faux signaux, et les frais pèsent plus lourd. À tester avec backtest.py :
+#   TIMEFRAME=5m python backtest.py --duree 48
+TIMEFRAME = os.environ.get("TIMEFRAME", "15m")
+BOUGIE_SECONDES = {'1m': 60, '5m': 300, '15m': 900}[TIMEFRAME]   # on scanne 1 fois par bougie close
+NB_TOP = 50                      # nombre de cryptos "en hausse" à scanner
+VOLUME_MIN_USDT = 10_000_000     # volume échangé minimum sur 24 h (≈ 9 M€)
+VIP_WATCHLIST = ['BTCUSDT', 'ETHUSDT', 'ALGOUSDT', 'NEARUSDT',
+                 'ZECUSDT', 'SOLUSDT', 'XRPUSDT']
+SUFFIXES_EXCLUS = ('UPUSDT', 'DOWNUSDT', 'BULLUSDT', 'BEARUSDT')  # tokens à effet de levier
 
-# ⚠️ TA LISTE VIP (Toujours scannée, peu importe le marché)
-VIP_WATCHLIST = ['BTCUSDT', 'ETHUSDT', 'ALGOUSDT', 'NEARUSDT', 'ZECUSDT', 'SOLUSDT', 'XRPUSDT']
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-# ⚠️ REMPLACE CES LIGNES PAR TES VRAIS CODES TELEGRAM ⚠️
-TELEGRAM_TOKEN = "8815500753:AAFc-MfHd8eyf4zVmtYyz35cQg4A3xEezWc"
-TELEGRAM_CHAT_ID = "9074323021"
+# Si Binance est bloqué dans ton pays / chez ton hébergeur (erreur 451),
+# tu peux tenter : export BINANCE_URL="https://data-api.binance.vision"
+BASE_URL = os.environ.get("BINANCE_URL", "https://api.binance.com")
+TIMEOUT = 10  # secondes, pour toutes les requêtes réseau
+
+app = Flask(__name__)
 derniers_signaux = {}
+etat = {"dernier_scan": None, "symboles": 0, "alertes": 0, "erreurs": 0}
+
 
 @app.route('/')
 def home():
-    return "Sonar Global Crypto + VIP est en ligne !"
+    return (f"Sonar en ligne | dernier scan : {etat['dernier_scan']} | "
+            f"{etat['symboles']} cryptos | {etat['alertes']} alertes | "
+            f"{etat['erreurs']} erreurs")
 
-def send_telegram_alert(message):
-    if "TON_TOKEN" in TELEGRAM_TOKEN: return
+
+# ---------------------------------------------------------------- réseau
+def http_json(url, data=None):
+    req = urllib.request.Request(url, data=data, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return json.loads(r.read().decode())
+
+
+def envoyer_telegram(message):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[Telegram non configuré]\n" + message.replace('<b>', '').replace('</b>', ''))
+        return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    data = urllib.parse.urlencode({'chat_id': TELEGRAM_CHAT_ID, 'text': message}).encode('utf-8')
+    data = urllib.parse.urlencode({
+        'chat_id': TELEGRAM_CHAT_ID, 'text': message, 'parse_mode': 'HTML'
+    }).encode('utf-8')
     try:
-        req = urllib.request.Request(url, data=data)
-        urllib.request.urlopen(req)
-    except: pass
+        http_json(url, data)
+    except Exception as e:
+        etat['erreurs'] += 1
+        print(f"⚠️ Envoi Telegram échoué : {e}")
 
-def get_top_cryptos():
-    url = "https://api.binance.com/api/v3/ticker/24hr"
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req) as response:
-        data = json.loads(response.read().decode())
-    
-    usdt_pairs = [d for d in data if d['symbol'].endswith('USDT')]
-    top_movers = sorted(usdt_pairs, key=lambda x: float(x['priceChangePercent']), reverse=True)[:50]
-    
-    top_symbols = [item['symbol'] for item in top_movers]
-    
-    # On fusionne le Top 50 avec ta Watchlist VIP (sans doublons)
-    tous_les_symbols = list(set(top_symbols + VIP_WATCHLIST))
-    return tous_les_symbols
 
-def fetch_binance_data(symbol):
-    url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={TIMEFRAME}&limit=100"
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req) as response:
-        data = json.loads(response.read().decode())
-    df = pd.DataFrame(data, columns=['time','open','high','low','close','volume','ct','qav','nt','tb','tq','i'])
-    for col in ['open','high','low','close','volume']: df[col] = pd.to_numeric(df[col])
+def get_symboles():
+    data = http_json(f"{BASE_URL}/api/v3/ticker/24hr")
+    paires = [d for d in data
+              if d['symbol'].endswith('USDT')
+              and not d['symbol'].endswith(SUFFIXES_EXCLUS)
+              and float(d['quoteVolume']) >= VOLUME_MIN_USDT]   # filtre de liquidité
+    top = sorted(paires, key=lambda x: float(x['priceChangePercent']), reverse=True)[:NB_TOP]
+    return sorted(set([d['symbol'] for d in top] + VIP_WATCHLIST))
+
+
+def fetch_klines(symbol, limit=100, start=None, end=None):
+    params = {'symbol': symbol, 'interval': TIMEFRAME, 'limit': limit}
+    if start is not None:
+        params['startTime'] = int(start)
+    if end is not None:
+        params['endTime'] = int(end)
+    data = http_json(f"{BASE_URL}/api/v3/klines?" + urllib.parse.urlencode(params))
+    df = pd.DataFrame(data, columns=['time', 'open', 'high', 'low', 'close', 'volume',
+                                     'ct', 'qav', 'nt', 'tb', 'tq', 'i'])
+    for col in ['open', 'high', 'low', 'close', 'volume', 'ct']:
+        df[col] = pd.to_numeric(df[col])
+    df['time'] = pd.to_datetime(df['time'], unit='ms')
     return df
 
-def check_signal(df):
+
+# ------------------------------------------------------------- indicateurs
+def ajouter_indicateurs(df):
+    """Calcule les indicateurs et marque, pour CHAQUE bougie, si elle déclenche un signal.
+    La même fonction sert au scanner et au backtest : ce qu'on teste est exactement ce qu'on utilise."""
+    df = df.copy()
     df['ema9'] = df['close'].ewm(span=9, adjust=False).mean()
     df['ema21'] = df['close'].ewm(span=21, adjust=False).mean()
-    
+
     delta = df['close'].diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = -delta.clip(upper=0).ewm(alpha=1/14, adjust=False).mean()
-    df['rsi'] = 100 - (100 / (1 + (gain / loss)))
-    
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    perte = -delta.clip(upper=0).ewm(alpha=1 / 14, adjust=False).mean()
+    df['rsi'] = 100 - (100 / (1 + gain / perte))
+
     exp12 = df['close'].ewm(span=12, adjust=False).mean()
     exp26 = df['close'].ewm(span=26, adjust=False).mean()
     df['macd'] = exp12 - exp26
     df['signal'] = df['macd'].ewm(span=9, adjust=False).mean()
-    
-    df['tr'] = np.maximum((df['high'] - df['low']), 
-                          np.maximum(abs(df['high'] - df['close'].shift(1)), 
-                                     abs(df['low'] - df['close'].shift(1))))
-    df['atr'] = df['tr'].rolling(14).mean()
-    
-    df['vol_ratio'] = df['volume'] / df['volume'].rolling(20).mean()
-    
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
-    
-    tendance_haussiere = last['ema9'] > last['ema21']
-    rsi_ok = last['rsi'] > 50
-    macd_croise = (last['macd'] > last['signal']) and (prev['macd'] <= prev['signal'])
-    signal_classique = tendance_haussiere and rsi_ok and macd_croise
-    
-    volume_explosif = (last['vol_ratio'] > 4.0) and (last['close'] > last['open'])
-    
-    if signal_classique or volume_explosif:
-        stop_loss = last['close'] - (2 * last['atr'])
-        type_alerte = "🚨 URGENCE VOLUME" if volume_explosif else "🟢 SIGNAL TENDANCE"
-        return True, {
-            'type': type_alerte, 'price': last['close'], 'stop_loss': stop_loss, 
-            'rsi': last['rsi'], 'vol_ratio': last['vol_ratio']
-        }
-    return False, None
 
-def sonar_loop():
-    print("📡 Sonar Global + VIP démarré.")
+    prev_close = df['close'].shift(1)
+    tr = np.maximum(df['high'] - df['low'],
+                    np.maximum((df['high'] - prev_close).abs(), (df['low'] - prev_close).abs()))
+    df['atr'] = tr.rolling(14).mean()
+
+    # volume comparé à la moyenne des 20 bougies PRÉCÉDENTES (sans la bougie en cours)
+    df['vol_ratio'] = df['volume'] / df['volume'].shift(1).rolling(20).mean()
+
+    croisement = (df['macd'] > df['signal']) & (df['macd'].shift(1) <= df['signal'].shift(1))
+    df['sig_tendance'] = (df['ema9'] > df['ema21']) & (df['rsi'] > 50) & croisement
+    df['sig_volume'] = (df['vol_ratio'] > 4.0) & (df['close'] > df['open'])
+    df['stop'] = df['close'] - 2 * df['atr']
+    return df
+
+
+# ----------------------------------------------------------------- scanner
+def scanner_une_fois():
+    symboles = get_symboles()
+    etat['symboles'] = len(symboles)
+    print(f"{datetime.datetime.now():%H:%M:%S} - scan de {len(symboles)} cryptos...")
+    maintenant_ms = time.time() * 1000
+
+    for symbole in symboles:
+        try:
+            df = fetch_klines(symbole, limit=100)
+            df = df[df['ct'] < maintenant_ms]          # on retire la bougie encore en cours
+            if len(df) < 50:
+                continue
+            df = ajouter_indicateurs(df)
+            last = df.iloc[-1]                          # dernière bougie CLOSE
+            volume = bool(last['sig_volume'])
+            if not (volume or bool(last['sig_tendance'])):
+                continue
+
+            maintenant = datetime.datetime.now()
+            if symbole in derniers_signaux:
+                heures = (maintenant - derniers_signaux[symbole]).total_seconds() / 3600
+                if heures < (0.5 if volume else 1.0):
+                    continue
+            derniers_signaux[symbole] = maintenant
+            etat['alertes'] += 1
+
+            titre = "🚨 URGENCE VOLUME" if volume else "🟢 SIGNAL TENDANCE"
+            envoyer_telegram(
+                f"{titre} : <b>{symbole}</b>\n\n"
+                f"💰 Prix : {last['close']:.4f} USDT\n"
+                f"🛑 Stop-loss : {last['stop']:.4f} USDT\n"
+                f"📊 RSI : {last['rsi']:.1f}\n"
+                f"🔊 Volume : {last['vol_ratio']:.1f}x la moyenne\n"
+                f"🕒 Bougie close à {last['time']:%H:%M} UTC"
+            )
+        except urllib.error.HTTPError as e:
+            etat['erreurs'] += 1
+            if e.code == 451:
+                print("⛔ Erreur 451 : Binance bloque cette adresse (pays ou hébergeur).")
+            elif e.code in (418, 429):
+                print("⏳ Binance limite le débit (trop de requêtes). Pause 60 s.")
+                time.sleep(60)
+            else:
+                print(f"⚠️ {symbole} : erreur HTTP {e.code}")
+        except Exception as e:
+            etat['erreurs'] += 1
+            print(f"⚠️ {symbole} : {type(e).__name__} {e}")
+        time.sleep(0.1)  # reste poli avec l'API
+
+
+def attendre_prochaine_bougie():
+    maintenant = time.time()
+    prochaine = (maintenant // BOUGIE_SECONDES + 1) * BOUGIE_SECONDES + 5  # +5 s de marge
+    time.sleep(max(1, prochaine - maintenant))
+
+
+def boucle():
+    print(f"📡 Sonar démarré (1 scan par bougie de {TIMEFRAME}, sur bougies closes).")
     while True:
         try:
-            symbols_a_scanner = get_top_cryptos()
-            print(f"Scan de {len(symbols_a_scanner)} cryptos (Top 50 + VIP)...")
-            
-            for symbol in symbols_a_scanner:
-                try:
-                    df = fetch_binance_data(symbol)
-                    if len(df) < 50: continue
-                    has_signal, data = check_signal(df)
-                    
-                    if has_signal:
-                        maintenant = datetime.datetime.now()
-                        if symbol in derniers_signaux:
-                            temps_ecoule = (maintenant - derniers_signaux[symbol]).total_seconds() / 3600
-                            cooldown = 0.5 if "VOLUME" in data['type'] else 1.0
-                            if temps_ecoule < cooldown: continue 
-                        
-                        derniers_signaux[symbol] = maintenant
-                        heure = maintenant.strftime('%H:%M:%S')
-                        
-                        msg = (
-                            f"{data['type']} : **{symbol}**\n\n"
-                            f"💰 Prix : {data['price']:.4f} $\n"
-                            f"🛑 Stop-Loss : {data['stop_loss']:.4f} $\n"
-                            f"📊 RSI : {data['rsi']:.1f}\n"
-                            f"🔊 Volume : {data['vol_ratio']:.1f}x\n"
-                            f"🕒 {heure}"
-                        )
-                        send_telegram_alert(msg)
-                except: pass
-                
-            time.sleep(SCAN_INTERVAL)
+            scanner_une_fois()
+            etat['dernier_scan'] = datetime.datetime.now().strftime('%H:%M:%S')
+        except urllib.error.HTTPError as e:
+            etat['erreurs'] += 1
+            print("⛔ Erreur 451 : Binance bloque cette adresse." if e.code == 451
+                  else f"⚠️ Erreur HTTP {e.code} sur la liste des cryptos")
         except Exception as e:
-            print(f"Erreur: {e}")
-            time.sleep(10)
+            etat['erreurs'] += 1
+            print(f"⚠️ Erreur de scan : {type(e).__name__} {e}")
+        attendre_prochaine_bougie()
 
-Thread(target=sonar_loop, daemon=True).start()
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
 
 if __name__ == "__main__":
+    Thread(target=boucle, daemon=True).start()
     port = int(os.environ.get("PORT", 8080))
     app.run(host='0.0.0.0', port=port)
