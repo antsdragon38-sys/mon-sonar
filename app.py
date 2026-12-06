@@ -23,6 +23,12 @@ import numpy as np
 import pandas as pd
 from flask import Flask
 
+try:
+    from zoneinfo import ZoneInfo
+    FUSEAU = ZoneInfo("Europe/Paris")
+except Exception:          # si le fuseau n'est pas disponible, on n'affiche que l'heure UTC
+    FUSEAU = None
+
 # --- CONFIGURATION ---
 # Durée d'une bougie : 1m, 5m ou 15m (défaut). Plus c'est court, plus l'alerte est rapide,
 # mais plus il y a de faux signaux, et les frais pèsent plus lourd. À tester avec backtest.py :
@@ -34,6 +40,11 @@ VOLUME_MIN_USDT = 10_000_000     # volume échangé minimum sur 24 h (≈ 9 M€
 VIP_WATCHLIST = ['BTCUSDT', 'ETHUSDT', 'ALGOUSDT', 'NEARUSDT',
                  'ZECUSDT', 'SOLUSDT', 'XRPUSDT']
 SUFFIXES_EXCLUS = ('UPUSDT', 'DOWNUSDT', 'BULLUSDT', 'BEARUSDT')  # tokens à effet de levier
+# Stablecoins : leur prix reste collé à 1 $, un "signal" dessus est du bruit
+STABLES = {'USDC', 'FDUSD', 'TUSD', 'USDP', 'USD1', 'RLUSD', 'BUSD', 'DAI', 'USDE', 'XUSD',
+           'PYUSD', 'BFUSD', 'USDS', 'UST', 'AEUR', 'EUR', 'EURI', 'EURC', 'GBP', 'USDG', 'U'}
+ATR_MIN_PCT = 0.08          # volatilité minimale (ATR en % du prix) : écarte les prix "plats"
+AGE_MAX_SECONDES = 180      # on n'envoie pas une alerte périmée (ex. après un redémarrage)
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -82,6 +93,7 @@ def get_symboles():
     paires = [d for d in data
               if d['symbol'].endswith('USDT')
               and not d['symbol'].endswith(SUFFIXES_EXCLUS)
+              and d['symbol'][:-4] not in STABLES
               and float(d['quoteVolume']) >= VOLUME_MIN_USDT]   # filtre de liquidité
     top = sorted(paires, key=lambda x: float(x['priceChangePercent']), reverse=True)[:NB_TOP]
     return sorted(set([d['symbol'] for d in top] + VIP_WATCHLIST))
@@ -124,23 +136,55 @@ def ajouter_indicateurs(df):
     tr = np.maximum(df['high'] - df['low'],
                     np.maximum((df['high'] - prev_close).abs(), (df['low'] - prev_close).abs()))
     df['atr'] = tr.rolling(14).mean()
+    df['atr_pct'] = df['atr'] / df['close'] * 100
 
     # volume comparé à la moyenne des 20 bougies PRÉCÉDENTES (sans la bougie en cours)
     df['vol_ratio'] = df['volume'] / df['volume'].shift(1).rolling(20).mean()
 
     croisement = (df['macd'] > df['signal']) & (df['macd'].shift(1) <= df['signal'].shift(1))
-    df['sig_tendance'] = (df['ema9'] > df['ema21']) & (df['rsi'] > 50) & croisement
-    df['sig_volume'] = (df['vol_ratio'] > 4.0) & (df['close'] > df['open'])
+    assez_volatil = df['atr_pct'] >= ATR_MIN_PCT
+    df['sig_tendance'] = (df['ema9'] > df['ema21']) & (df['rsi'] > 50) & croisement & assez_volatil
+    df['sig_volume'] = (df['vol_ratio'] > 4.0) & (df['close'] > df['open']) & assez_volatil
     df['stop'] = df['close'] - 2 * df['atr']
     return df
 
 
 # ----------------------------------------------------------------- scanner
+def taux_eur():
+    """Combien d'USDT vaut 1 € (pour afficher les montants en euros). None si indisponible."""
+    try:
+        return float(http_json(f"{BASE_URL}/api/v3/ticker/price?symbol=EURUSDT")['price'])
+    except Exception:
+        return None
+
+
+def formater_message(symbole, last, volume, eur):
+    titre = "🚨 URGENCE VOLUME" if volume else "🟢 SIGNAL TENDANCE"
+    prix, stop = last['close'], last['stop']
+
+    def en_eur(x):
+        return f" (≈ {x / eur:.4f} €)" if eur else ""
+
+    cloture = last['time'] + datetime.timedelta(seconds=BOUGIE_SECONDES)  # 'time' = ouverture
+    heure = f"{cloture:%H:%M} UTC"
+    if FUSEAU:
+        heure += f" ({cloture.tz_localize('UTC').tz_convert(FUSEAU):%H:%M} Paris)"
+    return (
+        f"{titre} : <b>{symbole}</b>\n\n"
+        f"💰 Prix : {prix:.4f} USDT{en_eur(prix)}\n"
+        f"🛑 Stop-loss : {stop:.4f} USDT{en_eur(stop)} ({(stop / prix - 1) * 100:.1f} %)\n"
+        f"📊 RSI : {last['rsi']:.1f}\n"
+        f"🔊 Volume : {last['vol_ratio']:.1f}x la moyenne\n"
+        f"🕒 Bougie close à {heure}"
+    )
+
+
 def scanner_une_fois():
     symboles = get_symboles()
     etat['symboles'] = len(symboles)
     print(f"{datetime.datetime.now():%H:%M:%S} - scan de {len(symboles)} cryptos...")
     maintenant_ms = time.time() * 1000
+    eur = taux_eur()
 
     for symbole in symboles:
         try:
@@ -150,6 +194,8 @@ def scanner_une_fois():
                 continue
             df = ajouter_indicateurs(df)
             last = df.iloc[-1]                          # dernière bougie CLOSE
+            if maintenant_ms - last['ct'] > AGE_MAX_SECONDES * 1000:
+                continue                                # bougie trop ancienne : alerte périmée
             volume = bool(last['sig_volume'])
             if not (volume or bool(last['sig_tendance'])):
                 continue
@@ -162,15 +208,7 @@ def scanner_une_fois():
             derniers_signaux[symbole] = maintenant
             etat['alertes'] += 1
 
-            titre = "🚨 URGENCE VOLUME" if volume else "🟢 SIGNAL TENDANCE"
-            envoyer_telegram(
-                f"{titre} : <b>{symbole}</b>\n\n"
-                f"💰 Prix : {last['close']:.4f} USDT\n"
-                f"🛑 Stop-loss : {last['stop']:.4f} USDT\n"
-                f"📊 RSI : {last['rsi']:.1f}\n"
-                f"🔊 Volume : {last['vol_ratio']:.1f}x la moyenne\n"
-                f"🕒 Bougie close à {last['time']:%H:%M} UTC"
-            )
+            envoyer_telegram(formater_message(symbole, last, volume, eur))
         except urllib.error.HTTPError as e:
             etat['erreurs'] += 1
             if e.code == 451:
