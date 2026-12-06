@@ -1,4 +1,4 @@
+flask
 pandas
 numpy
-flask
-requests
+tzdata
